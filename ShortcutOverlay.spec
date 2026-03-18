@@ -34,7 +34,7 @@ exe = EXE(
     upx=True,
     console=False,       # 터미널 창 숨김
     disable_windowed_traceback=False,
-    argv_emulation=True, # macOS 앱처럼 동작
+    argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
@@ -63,7 +63,7 @@ app = BUNDLE(
         'CFBundleDisplayName': 'ShortcutOverlay',
         'CFBundleVersion': '2.0.0',
         'CFBundleShortVersionString': '2.0',
-        'LSUIElement': False,
+        'LSUIElement': True,
         'NSHighResolutionCapable': True,
     },
 )

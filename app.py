@@ -9,8 +9,19 @@ macOS 앱 전환 시 메뉴바를 자동으로 읽어 단축키를 실시간 표
 
 import tkinter as tk
 from tkinter import messagebox
-import json, subprocess, threading, time
+import json, subprocess, threading, time, ctypes
 from pathlib import Path
+
+# ── Command 키 감지 (CoreGraphics C 함수 — PyObjC 없이 동작) ──
+try:
+    _cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+    _cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
+    _cg.CGEventSourceFlagsState.argtypes = [ctypes.c_int32]
+    def _cmd_key_pressed():
+        # kCGEventSourceStateHIDSystemState=1, NSEventModifierFlagCommand=1<<20
+        return bool(_cg.CGEventSourceFlagsState(1) & (1 << 20))
+except Exception:
+    def _cmd_key_pressed(): return False
 
 # ── 메뉴바 아이콘 (PyObjC) ────────────────────────────────────
 try:
@@ -611,6 +622,140 @@ except ImportError:
     def clear_cache(app=None): pass
 
 
+# ── Command-mode 최소 오버레이 ────────────────────────────────
+class CmdModeOverlay:
+    """Command 키를 누르는 동안 표시되는 단축키 전용 오버레이.
+    키보드 포커스를 빼앗지 않아 즉시 단축키 입력 가능."""
+
+    def __init__(self, parent, c):
+        self.win = tk.Toplevel(parent)
+        self.win.wm_title("__shortcut_cmd_overlay__")
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.93)
+        self.win.configure(bg=c["bg"])
+        self.win.withdraw()
+        self.c = c
+        self._visible = False
+
+        sw = parent.winfo_screenwidth()
+        self.win.geometry(f"320x560+{sw - 340}+60")
+        self._build(c)
+
+    def _build(self, c):
+        self.hdr = tk.Label(
+            self.win, text="", bg=c["card"], fg=c["text"],
+            font=("SF Pro Display", 12, "bold"), anchor="w", padx=12, pady=7)
+        self.hdr.pack(fill="x")
+        tk.Frame(self.win, bg=c["border"], height=1).pack(fill="x")
+
+        outer = tk.Frame(self.win, bg=c["bg"])
+        outer.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(outer, bg=c["bg"], highlightthickness=0, bd=0)
+        sb = tk.Scrollbar(outer, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.canvas.pack(fill="both", expand=True)
+
+        self.content = tk.Frame(self.canvas, bg=c["bg"])
+        self._cw = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.content.bind("<Configure>",
+                          lambda e: self.canvas.configure(
+                              scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfig(self._cw, width=e.width))
+        self.canvas.bind("<MouseWheel>", self._scroll)
+        self.content.bind("<MouseWheel>", self._scroll)
+
+    def _scroll(self, e):
+        if e.delta:
+            self.canvas.yview_scroll(int(-1 * e.delta / 120), "units")
+        elif e.num == 4:
+            self.canvas.yview_scroll(-1, "units")
+        elif e.num == 5:
+            self.canvas.yview_scroll(1, "units")
+
+    def _restore_focus(self, app_name):
+        """이전 앱으로 키보드 포커스 복원"""
+        if not app_name or not MENUBAR_OK:
+            return
+        try:
+            from AppKit import NSWorkspace
+            for app in NSWorkspace.sharedWorkspace().runningApplications():
+                if app.localizedName() == app_name:
+                    app.activateWithOptions_(1 << 1)  # NSApplicationActivateIgnoringOtherApps
+                    break
+        except Exception:
+            pass
+
+    def render(self, app_name, merged):
+        c = self.c
+        self.hdr.config(text=f"  {app_name}" if app_name else "  ShortcutOverlay")
+        for w in self.content.winfo_children():
+            w.destroy()
+
+        if not merged:
+            tk.Label(self.content, text="단축키 없음",
+                     bg=c["bg"], fg=c["muted"],
+                     font=("SF Pro Display", 11), pady=20).pack()
+            return
+
+        for cat_name, shortcuts in merged.items():
+            ch = tk.Frame(self.content, bg=c["bg"])
+            ch.pack(fill="x", padx=10, pady=(8, 2))
+            tk.Label(ch, text=cat_name.upper(), font=("SF Pro Text", 9, "bold"),
+                     bg=c["bg"], fg=c["cat"]).pack(side="left")
+            tk.Frame(ch, bg=c["border"], height=1).pack(
+                side="left", fill="x", expand=True, padx=(6, 0), pady=5)
+            for s in shortcuts:
+                row = tk.Frame(self.content, bg=c["card"])
+                row.pack(fill="x", padx=10, pady=1)
+                row.bind("<MouseWheel>", self._scroll)
+                tk.Label(row, text=s.get("key", ""),
+                         font=("SF Mono", 11, "bold"),
+                         bg=c["key_bg"], fg=c["key_fg"],
+                         padx=6, pady=2, relief="flat").pack(
+                             side="left", padx=(8, 6), pady=3)
+                tk.Label(row, text=s.get("desc", ""),
+                         font=("SF Pro Text", 11),
+                         bg=c["card"], fg=c["text"],
+                         anchor="w").pack(side="left", fill="x", padx=(0, 8), pady=3)
+        self.canvas.yview_moveto(0)
+
+    def _raise_above_all(self):
+        """NSApp.windows()를 순회해 오버레이 창 레벨을 NSStatusWindowLevel(25)로 설정"""
+        try:
+            from AppKit import NSApp
+            for w in NSApp.windows():
+                try:
+                    if w.title() == "__shortcut_cmd_overlay__":
+                        w.setLevel_(25)          # NSStatusWindowLevel
+                        w.orderFrontRegardless()
+                        return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def show(self, app_name, merged):
+        self.render(app_name, merged)
+        self.win.deiconify()
+        self.win.attributes("-topmost", True)   # deiconify 후 재적용
+        self._raise_above_all()
+        self._visible = True
+        # deiconify 후 포커스를 이전 앱으로 복원, 복원 후 창을 다시 위로
+        def _restore_then_raise():
+            self._restore_focus(app_name)
+            self.win.after(30, self._raise_above_all)
+        self.win.after(20, _restore_then_raise)
+
+    def hide(self):
+        if self._visible:
+            self.win.withdraw()
+            self._visible = False
+
+
 # ── 메인 앱 ──────────────────────────────────────────────────
 class ShortcutOverlay:
     def __init__(self):
@@ -651,8 +796,15 @@ class ShortcutOverlay:
         self.menu_cache   = {}
 
         self._build_ui()
+        self.cmd_overlay = CmdModeOverlay(self.root, self.c)
         self._setup_menubar()
+        self._setup_cmd_key_monitor()
         self._start_monitor()
+        # 시작 시 메인 창 숨기기 — Command 키 오버레이만 사용
+        self.root.withdraw()
+        self.window_visible = False
+        if MENUBAR_OK and hasattr(self, '_toggle_item'):
+            self._toggle_item.setTitle_("단축키 보기")
 
     # ── UI ───────────────────────────────────────────────────
     def _build_ui(self):
@@ -730,9 +882,14 @@ class ShortcutOverlay:
                       lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>",
                          lambda e: self.canvas.itemconfig(self._cw, width=e.width))
-        self.canvas.bind_all("<MouseWheel>", self._scroll)
-        self.canvas.bind_all("<Button-4>",   self._scroll)
-        self.canvas.bind_all("<Button-5>",   self._scroll)
+        self.canvas.bind_all("<MouseWheel>",       self._scroll)
+        self.canvas.bind_all("<Shift-MouseWheel>", self._scroll_x)
+        for seq in ("<Button-4>", "<Button-5>", "<Button-6>", "<Button-7>"):
+            try:
+                handler = self._scroll if seq in ("<Button-4>", "<Button-5>") else self._scroll_x
+                self.canvas.bind_all(seq, handler)
+            except Exception:
+                pass
 
         tk.Frame(self.root, bg=c["border"], height=1).pack(fill="x")
         self.status_lbl = tk.Label(self.root, text="● 대기 중",
@@ -741,9 +898,27 @@ class ShortcutOverlay:
         self.status_lbl.pack(side="left", padx=12, pady=4)
 
     def _scroll(self, e):
-        if e.num == 4: self.canvas.yview_scroll(-1, "units")
-        elif e.num == 5: self.canvas.yview_scroll(1, "units")
-        else: self.canvas.yview_scroll(int(-1 * e.delta / 120), "units")
+        if e.num == 4:
+            self.canvas.yview_scroll(-1, "units")
+        elif e.num == 5:
+            self.canvas.yview_scroll(1, "units")
+        elif e.delta:
+            # 트랙패드는 delta가 작으므로(±3~15), 120 단위 마우스 휠과 구분 처리
+            if abs(e.delta) >= 120:
+                self.canvas.yview_scroll(int(-1 * e.delta / 120), "units")
+            else:
+                self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    def _scroll_x(self, e):
+        if e.num == 6:
+            self.canvas.xview_scroll(-1, "units")
+        elif e.num == 7:
+            self.canvas.xview_scroll(1, "units")
+        elif e.delta:
+            if abs(e.delta) >= 120:
+                self.canvas.xview_scroll(int(-1 * e.delta / 120), "units")
+            else:
+                self.canvas.xview_scroll(-1 if e.delta > 0 else 1, "units")
 
     def _clear_ph(self, e):
         if self.search_entry.get() == "단축키 검색...":
@@ -933,16 +1108,17 @@ class ShortcutOverlay:
 
     # ── 메뉴바 아이콘 ────────────────────────────────────────
     def _setup_menubar(self):
-        # 창 닫기(X) → 숨기기로 처리
+        # 창 닫기(X) / Command+Q / Command+W → 종료 대신 숨기기
         self.root.protocol("WM_DELETE_WINDOW", self.toggle_window)
+        try:
+            self.root.createcommand("::tk::mac::Quit", self.toggle_window)
+        except Exception:
+            pass
+        self.root.bind_all("<Command-w>", lambda e: self.toggle_window())
         self.window_visible = True
 
         if not MENUBAR_OK:
             return
-
-        # Dock 아이콘 숨기기
-        NSApplication.sharedApplication().setActivationPolicy_(
-            NSApplicationActivationPolicyAccessory)
 
         # 상태바 아이콘
         self._sb = NSStatusBar.systemStatusBar()
@@ -966,6 +1142,36 @@ class ShortcutOverlay:
         menu.addItem_(quit_item)
         self._si.setMenu_(menu)
 
+    def _setup_cmd_key_monitor(self):
+        """Command 키 상태 폴링 — 메인 스레드(tkinter after)에서 실행"""
+        self._cmd_key_shown = False
+        self._prev_cmd = False
+        self.root.after(200, self._poll_cmd_key)
+
+    def _poll_cmd_key(self):
+        if not self.monitoring:
+            return
+        try:
+            cmd_pressed = _cmd_key_pressed()
+            if cmd_pressed != self._prev_cmd:
+                self._prev_cmd = cmd_pressed
+                if cmd_pressed:
+                    self._cmd_key_shown = True
+                    self._show_for_cmd()
+                elif self._cmd_key_shown:
+                    self._cmd_key_shown = False
+                    self._hide_for_cmd()
+        except Exception:
+            pass
+        self.root.after(50, self._poll_cmd_key)
+
+    def _show_for_cmd(self):
+        merged = self._merge(self.current_app) if self.current_app else {}
+        self.cmd_overlay.show(self.current_app or "", merged)
+
+    def _hide_for_cmd(self):
+        self.cmd_overlay.hide()
+
     def toggle_window(self):
         if self.window_visible:
             self.root.withdraw()
@@ -973,6 +1179,8 @@ class ShortcutOverlay:
             if MENUBAR_OK:
                 self._toggle_item.setTitle_("단축키 보기")
         else:
+            if MENUBAR_OK:
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             self.root.deiconify()
             self.root.lift()
             self.window_visible = True
